@@ -6810,11 +6810,20 @@ function readRecord(raw,prior={},history=[],verified=false){
   const business=short(raw.business),resolved=isBiz(business)?business:BIZ.find(b=>b.name===business)?.id||BIZ_SAY.find(([,re])=>re.test(business))?.[0];
   const district=short(raw.district).match(/[가-힣]+구(?=$|\s)/g)?.find(gu=>TRDAR.some(t=>t.gu===gu));
   const options=[...new Set([...(prior.options||[]),...list(raw.options,6)])].filter(k=>decisionOptions.includes(k)&&!remove.has('option.'+k)&&(k!=='kiosk'||kiosk));
+  const partTimeDuringLeave=/(?:휴학.{0,55}(?:알바|아르바이트)|(?:알바|아르바이트).{0,30}휴학)/;
+  const confirmedLeaveWork=options.includes('leave')&&!remove.has('option.alba')&&!remove.has('albaDuringLeave')
+    &&partTimeDuringLeave.test(turn.text)&&!/(?:알바|아르바이트).{0,15}(?:하지\s*않|안\s*할|안\s*해|빼\s*주|제외|취소|미정)/.test(turn.text)
+    &&!/[?？]/.test(turn.text);
+  const conditionalWork=confirmedLeaveWork||(options.includes('leave')&&raw.albaDuringLeave===true
+    &&Object.hasOwn(facts,'wage')&&Object.hasOwn(facts,'weekly')&&!remove.has('option.alba')&&!remove.has('albaDuringLeave')
+    &&history.some(m=>m.role==='user'&&partTimeDuringLeave.test(m.text)));
+  if(conditionalWork&&!options.includes('alba'))options.push('alba');
   const locations=verified?{areas:prior.areas||[],outsideSeoul:prior.outsideSeoul||''}:candidateState(raw,prior,remove,turn,district||prior.district);
   const combined=(key,length)=>list([...previous(key,[]),...list(raw[key],length)],length);
   const result={revision:3,options,facts,...locations,pendingTuition:pending||null,clearedFacts:[...cleared],business:resolved||previous('business',''),
     district:locations.outsideSeoul?'':district||previous('district',''),situation:short(raw.situation)||previous('situation',''),interests:combined('interests',8)};
   for(const k of ['studying','committed','siteAsked','customerSupport','albaDuringLeave'])result[k]=!remove.has(k)&&(raw[k]===true||previous(k,false));
+  result.albaDuringLeave=options.includes('alba')&&(conditionalWork||result.albaDuringLeave);
   return result;
 }
 function consultationSnapshot(forReport=false){
@@ -6971,8 +6980,15 @@ async function openConsultationReport(){
 
 function splitQuestion(text){
   const full=String(text||'').trim();
-  const match=full.match(/(?:^|(?<=[.!?。！？\n])\s*)([^.!?。！？\n]+(?:[?？]|(?:알려\s*주세요|말씀해\s*주세요|골라\s*주세요)[.!]?))$/);
-  return match?{body:full.slice(0,match.index).trim(),question:match[1].trim()}:{body:full,question:''};
+  const sentences=full.split(/(?<=[.!?。！？])\s+|\n+/);
+  const questions=[],statements=[];
+  for(const sentence of sentences){
+    const part=sentence.trim();
+    if(!part)continue;
+    if(/(?:[?？]|(?:알려\s*주세요|말씀해\s*주세요|골라\s*주세요)[.!]?)$/.test(part))questions.push(part);
+    else statements.push(part);
+  }
+  return {body:questions.length?statements.join(' '):full,question:questions.at(-1)||'',questions};
 }
 const questionPatterns=[
   ['unit',/뜻인가|뜻이\s*맞|말씀(?:하신|이신|인가)|원보다\s*큰|원\s*단위|금액이\s*맞/],
@@ -6998,17 +7014,18 @@ function questionCategory(text,hint){
   return matched||(questionTopics.includes(hint)&&hint!=='none'?hint:'other');
 }
 function askedQuestions(history){
-  return history.filter(m=>m.role==='ai').map(m=>{
-    const text=m.questionText||splitQuestion(m.text).question;
-    return {text,topic:questionCategory(text,m.questionTopic)};
-  }).filter(q=>q.text);
+  return history.filter(m=>m.role==='ai').flatMap(m=>{
+    if(m.questionText)return [{text:m.questionText,topic:questionCategory(m.questionText,m.questionTopic)}];
+    return splitQuestion(m.text).questions.map(text=>({text,topic:questionCategory(text,m.questionTopic)}));
+  });
 }
 function reviewQuestion(data,history,unit){
   if(typeof data?.reply!=='string'||!data.reply.trim()||typeof data.openReport!=='boolean'){
     const error=new Error('Gemini 상담 답변 형식 오류');error.badReply=true;throw error;
   }
   const {body,question:embedded}=splitQuestion(data?.reply);
-  const question=(typeof data?.question==='string'&&data.question.trim())||embedded;
+  const structured=typeof data.question==='string'?data.question.trim():'';
+  const question=(structured&&(splitQuestion(structured).question||structured))||embedded;
   const topic=questionCategory(question,data?.questionTopic);
   if(unit?.ask){
     if(/원|단위/.test(question)&&/뜻|맞|의미|인가요|단위|말씀|말하는|말하신/.test(question)&&!/(?:몇\s*학기|학기\s*수|몇\s*개월)/.test(question))return {text:question,questionText:question,questionTopic:'unit'};
